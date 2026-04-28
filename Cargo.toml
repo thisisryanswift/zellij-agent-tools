@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "crates/shared",
+    "crates/mcp-server",
+    "crates/zellij-plugin",
+]
+resolver = "2"
