@@ -1,6 +1,6 @@
 # V1 Runbook
 
-This runbook describes the repeatable v1 path for running `zellij-mcp` as a user-directed pane observation bridge for coding agents.
+This runbook describes the repeatable v1 path for running `zellij-agent-tools` as a user-directed pane observation bridge for coding agents. The v1 crate, binary, and pipe names still use the `zellij-mcp-*` prefix for compatibility.
 
 ## V1 Definition
 

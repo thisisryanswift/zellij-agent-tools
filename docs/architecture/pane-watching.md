@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`zellij-mcp` lets a coding agent inspect terminal output the user has explicitly shared from Zellij. It is an observation router, not a terminal automation system.
+`zellij-agent-tools` lets a coding agent inspect terminal output the user has explicitly shared from Zellij. It is an observation router, not a terminal automation system. The v1 crate, binary, and pipe names still use the `zellij-mcp-*` prefix for compatibility.
 
 ## Roles
 

@@ -1,10 +1,12 @@
-# zellij-mcp
+# zellij-agent-tools
 
-User-directed Zellij pane watching for coding agents.
+User-approved Zellij pane tools for coding agents.
 
 This project is a hybrid Zellij plugin plus local sidecar. The plugin is the user-visible consent and capture surface inside Zellij. The sidecar exposes bounded, primitive read/status commands that match the intended MCP tool contract for panes the user has explicitly chosen to watch.
 
 The current sidecar surface includes CLI commands, a Rust service layer, and an MCP stdio server mode for local client integration.
+
+The v1 crate, binary, and pipe names still use the `zellij-mcp-*` prefix for compatibility.
 
 ## V1 Boundaries
 
