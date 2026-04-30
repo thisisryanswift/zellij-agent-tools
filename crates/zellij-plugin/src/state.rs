@@ -1,4 +1,4 @@
-use zellij_mcp_shared::{PaneIdentity, WatchRequest, WatchState};
+use zellij_mcp_shared::{PaneIdentity, PaneKind, WatchRequest, WatchState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneRow {
@@ -25,6 +25,7 @@ impl PaneRow {
 pub struct WatchRecord {
     pub identity: PaneIdentity,
     pub state: WatchState,
+    pub consent_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,22 +41,13 @@ impl Default for PermissionUiState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidecarUiState {
-    Unknown,
-    Connected,
-    Disconnected,
-}
-
-impl Default for SidecarUiState {
-    fn default() -> Self {
-        Self::Unknown
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentPrompt {
-    pub identity: PaneIdentity,
+    pub identity: Option<PaneIdentity>,
+    pub request_id: Option<String>,
+    pub requested_at_ms: Option<u64>,
+    pub requester: Option<String>,
+    pub target_label: Option<String>,
     pub label: String,
 }
 
@@ -66,7 +58,6 @@ pub struct ConsentState {
     watches: Vec<WatchRecord>,
     pending_prompt: Option<ConsentPrompt>,
     pub permission: PermissionUiState,
-    pub sidecar: SidecarUiState,
     pub notice: Option<String>,
 }
 
@@ -99,12 +90,12 @@ impl ConsentState {
         self.panes.iter().find(|pane| pane.identity == *identity)
     }
 
-    pub fn replace_panes(&mut self, panes: Vec<PaneRow>) {
+    pub fn replace_panes(&mut self, panes: Vec<PaneRow>) -> bool {
         self.panes = panes;
         if self.selected >= self.panes.len() {
             self.selected = self.panes.len().saturating_sub(1);
         }
-        self.mark_missing_watches_stale();
+        self.mark_missing_watches_stale()
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -124,9 +115,31 @@ impl ConsentState {
         };
 
         self.pending_prompt = Some(ConsentPrompt {
-            identity: pane.identity.clone(),
+            identity: Some(pane.identity.clone()),
+            request_id: None,
+            requested_at_ms: None,
+            requester: None,
+            target_label: None,
             label: pane.label(),
         });
+    }
+
+    pub fn watch_selected(&mut self) -> Option<PaneIdentity> {
+        let Some(identity) = self
+            .selected_pane()
+            .filter(|pane| pane.identity.kind == PaneKind::Terminal)
+            .map(|pane| pane.identity.clone())
+        else {
+            self.notice = Some("No selected terminal pane available to watch".to_owned());
+            return None;
+        };
+
+        self.set_watch(identity.clone(), WatchState::Watched);
+        self.notice = Some(format!(
+            "Pane is now watched: tab {} pane {}",
+            identity.tab_id, identity.pane_id
+        ));
+        Some(identity)
     }
 
     pub fn request_watch_focused(&mut self) {
@@ -136,27 +149,39 @@ impl ConsentState {
         };
 
         self.pending_prompt = Some(ConsentPrompt {
-            identity: pane.identity.clone(),
+            identity: Some(pane.identity.clone()),
+            request_id: None,
+            requested_at_ms: None,
+            requester: None,
+            target_label: None,
             label: pane.label(),
         });
     }
 
-    pub fn confirm_pending(&mut self) {
+    pub fn confirm_pending(&mut self) -> Option<PaneIdentity> {
         let Some(prompt) = self.pending_prompt.take() else {
-            return;
+            return None;
+        };
+        let identity = prompt
+            .identity
+            .or_else(|| self.selected_pane().map(|pane| pane.identity.clone()));
+        let Some(identity) = identity else {
+            self.notice = Some("No pane selected for watch confirmation".to_owned());
+            return None;
         };
 
-        let state = if self.pane_exists(&prompt.identity) {
+        let state = if self.pane_exists(&identity) {
             WatchState::Watched
         } else {
             WatchState::Stale
         };
-        self.set_watch(prompt.identity, state);
+        self.set_watch(identity.clone(), state);
         self.notice = Some(match state {
             WatchState::Watched => "Pane is now watched".to_owned(),
             WatchState::Stale => "Pane disappeared before watch confirmation".to_owned(),
             _ => unreachable!(),
         });
+        Some(identity)
     }
 
     pub fn cancel_pending(&mut self) {
@@ -165,45 +190,79 @@ impl ConsentState {
     }
 
     pub fn request_watch_from_agent(&mut self, request: WatchRequest) -> bool {
-        let Some(pane) = self.panes.iter().find(|pane| {
-            pane.identity.tab_id == request.tab_id && pane.identity.pane_id == request.pane_id
-        }) else {
+        if request.tab_id.is_none() && request.pane_id.is_none() {
+            if self.panes.is_empty() {
+                self.notice = Some("No terminal panes available to watch".to_owned());
+                return false;
+            }
+
+            self.pending_prompt = Some(ConsentPrompt {
+                identity: None,
+                request_id: Some(request.request_id),
+                requested_at_ms: Some(request.requested_at_ms),
+                requester: Some(sanitize_label(&request.requester)),
+                target_label: None,
+                label: sanitize_label(&request.label),
+            });
+            return true;
+        }
+
+        let (Some(tab_id), Some(pane_id)) = (request.tab_id, request.pane_id) else {
+            self.notice = Some("Requested pane target is incomplete".to_owned());
+            return false;
+        };
+        let Some(pane) = self
+            .panes
+            .iter()
+            .find(|pane| pane.identity.tab_id == tab_id && pane.identity.pane_id == pane_id)
+        else {
             self.notice = Some(format!(
                 "Requested pane no longer exists: tab {} pane {}",
-                request.tab_id, request.pane_id
+                tab_id, pane_id
             ));
             return false;
         };
 
         self.pending_prompt = Some(ConsentPrompt {
-            identity: pane.identity.clone(),
-            label: format!("{} ({})", pane.label(), sanitize_label(&request.label)),
+            identity: Some(pane.identity.clone()),
+            request_id: Some(request.request_id),
+            requested_at_ms: Some(request.requested_at_ms),
+            requester: Some(sanitize_label(&request.requester)),
+            target_label: Some(pane.label()),
+            label: sanitize_label(&request.label),
         });
         true
     }
 
-    pub fn unwatch_selected(&mut self) {
+    pub fn unwatch_selected(&mut self) -> Option<PaneIdentity> {
         let Some(identity) = self.selected_pane().map(|pane| pane.identity.clone()) else {
-            return;
+            self.notice = Some("No selected pane available to unwatch".to_owned());
+            return None;
         };
 
-        self.set_watch(identity, WatchState::Revoked);
-        self.notice = Some("Pane watch revoked".to_owned());
+        self.set_watch(identity.clone(), WatchState::Revoked);
+        self.notice = Some(format!(
+            "Pane watch revoked: tab {} pane {}",
+            identity.tab_id, identity.pane_id
+        ));
+        Some(identity)
     }
 
-    pub fn watch_focused(&mut self) {
+    pub fn watch_focused(&mut self) -> Option<PaneIdentity> {
         let Some(identity) = self
             .panes
             .iter()
             .find(|pane| pane.focused)
+            .filter(|pane| pane.identity.kind == PaneKind::Terminal)
             .map(|pane| pane.identity.clone())
         else {
             self.notice = Some("No focused terminal pane available to watch".to_owned());
-            return;
+            return None;
         };
 
-        self.set_watch(identity, WatchState::Watched);
+        self.set_watch(identity.clone(), WatchState::Watched);
         self.notice = Some("Focused pane is now watched".to_owned());
+        Some(identity)
     }
 
     pub fn unwatch_focused(&mut self) {
@@ -273,9 +332,17 @@ impl ConsentState {
             .iter_mut()
             .find(|watch| watch.identity == identity)
         {
+            if state == WatchState::Watched && watch.state != WatchState::Watched {
+                watch.consent_epoch = watch.consent_epoch.saturating_add(1).max(1);
+            }
             watch.state = state;
         } else {
-            self.watches.push(WatchRecord { identity, state });
+            let consent_epoch = if state == WatchState::Watched { 1 } else { 0 };
+            self.watches.push(WatchRecord {
+                identity,
+                state,
+                consent_epoch,
+            });
         }
     }
 
@@ -283,12 +350,13 @@ impl ConsentState {
         self.panes.iter().any(|pane| pane.identity == *identity)
     }
 
-    fn mark_missing_watches_stale(&mut self) {
+    fn mark_missing_watches_stale(&mut self) -> bool {
         let pane_identities: Vec<PaneIdentity> = self
             .panes
             .iter()
             .map(|pane| pane.identity.clone())
             .collect();
+        let mut changed = false;
         for watch in &mut self.watches {
             if watch.state == WatchState::Watched
                 && !pane_identities
@@ -296,8 +364,10 @@ impl ConsentState {
                     .any(|identity| *identity == watch.identity)
             {
                 watch.state = WatchState::Stale;
+                changed = true;
             }
         }
+        changed
     }
 }
 
@@ -367,6 +437,39 @@ mod tests {
     }
 
     #[test]
+    fn controller_watch_selected_watches_without_prompt() {
+        let mut state = ConsentState::default();
+        let pane_a = pane(1, "build");
+        let pane_b = pane(2, "logs");
+        state.replace_panes(vec![pane_a.clone(), pane_b.clone()]);
+        state.move_selection(1);
+
+        let watched = state.watch_selected();
+
+        assert_eq!(watched, Some(pane_b.identity.clone()));
+        assert_eq!(state.watch_state(&pane_a.identity), WatchState::Unwatched);
+        assert_eq!(state.watch_state(&pane_b.identity), WatchState::Watched);
+        assert!(state.pending_prompt().is_none());
+    }
+
+    #[test]
+    fn controller_unwatch_selected_revokes_selected_pane() {
+        let mut state = ConsentState::default();
+        let pane_a = pane(1, "build");
+        let pane_b = pane(2, "logs");
+        state.replace_panes(vec![pane_a.clone(), pane_b.clone()]);
+        state.watch_selected();
+        state.move_selection(1);
+        state.watch_selected();
+
+        let revoked = state.unwatch_selected();
+
+        assert_eq!(revoked, Some(pane_b.identity.clone()));
+        assert_eq!(state.watch_state(&pane_a.identity), WatchState::Watched);
+        assert_eq!(state.watch_state(&pane_b.identity), WatchState::Revoked);
+    }
+
+    #[test]
     fn cancelling_selection_leaves_watch_state_unchanged() {
         let mut state = ConsentState::default();
         state.replace_panes(vec![pane(1, "build")]);
@@ -411,6 +514,18 @@ mod tests {
     }
 
     #[test]
+    fn replace_panes_reports_when_watched_pane_becomes_stale() {
+        let mut state = ConsentState::default();
+        let watched = pane(1, "build");
+        state.replace_panes(vec![watched.clone(), pane(2, "logs")]);
+
+        assert!(state.watch_selected().is_some());
+        assert!(!state.replace_panes(vec![watched.clone(), pane(2, "logs")]));
+        assert!(state.replace_panes(vec![pane(2, "logs")]));
+        assert_eq!(state.watch_state(&watched.identity), WatchState::Stale);
+    }
+
+    #[test]
     fn watch_focused_watches_only_the_focused_pane() {
         let mut state = ConsentState::default();
         let mut pane_a = pane(1, "build");
@@ -419,14 +534,16 @@ mod tests {
         pane_b.focused = true;
         state.replace_panes(vec![pane_a.clone(), pane_b.clone()]);
 
-        state.watch_focused();
+        let watched = state.watch_focused();
 
+        assert_eq!(watched, Some(pane_b.identity.clone()));
         assert_eq!(state.watch_state(&pane_a.identity), WatchState::Unwatched);
         assert_eq!(state.watch_state(&pane_b.identity), WatchState::Watched);
+        assert!(state.pending_prompt().is_none());
     }
 
     #[test]
-    fn request_watch_focused_requires_later_confirmation() {
+    fn request_watch_focused_still_requires_later_confirmation() {
         let mut state = ConsentState::default();
         let focused = pane(1, "build");
         state.replace_panes(vec![focused.clone(), pane(2, "logs")]);
@@ -436,8 +553,64 @@ mod tests {
         assert_eq!(state.watch_state(&focused.identity), WatchState::Unwatched);
         assert_eq!(
             state.pending_prompt().map(|prompt| &prompt.identity),
-            Some(&focused.identity)
+            Some(&Some(focused.identity.clone()))
         );
+    }
+
+    #[test]
+    fn watch_focused_does_not_prompt_for_user_initiated_share() {
+        let mut state = ConsentState::default();
+        let focused = pane(1, "build");
+        state.replace_panes(vec![focused.clone()]);
+
+        let watched = state.watch_focused();
+
+        assert_eq!(watched, Some(focused.identity.clone()));
+        assert_eq!(state.watch_state(&focused.identity), WatchState::Watched);
+        assert!(state.pending_prompt().is_none());
+    }
+
+    #[test]
+    fn watch_focused_reports_no_focused_terminal_pane() {
+        let mut state = ConsentState::default();
+        let mut unfocused = pane(1, "build");
+        unfocused.focused = false;
+        state.replace_panes(vec![unfocused]);
+
+        let watched = state.watch_focused();
+
+        assert!(watched.is_none());
+        assert_eq!(state.watched_count(), 0);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("No focused terminal pane available to watch")
+        );
+    }
+
+    #[test]
+    fn watch_focused_ignores_plugin_panes() {
+        let mut state = ConsentState::default();
+        let mut plugin = pane(1, "plugin");
+        plugin.identity.kind = PaneKind::Plugin;
+        state.replace_panes(vec![plugin]);
+
+        let watched = state.watch_focused();
+
+        assert!(watched.is_none());
+        assert_eq!(state.watched_count(), 0);
+    }
+
+    #[test]
+    fn watch_focused_is_idempotent_for_already_watched_pane() {
+        let mut state = ConsentState::default();
+        let focused = pane(1, "build");
+        state.replace_panes(vec![focused.clone()]);
+
+        state.watch_focused();
+        state.watch_focused();
+
+        assert_eq!(state.watched_count(), 1);
+        assert_eq!(state.watch_state(&focused.identity), WatchState::Watched);
     }
 
     #[test]
@@ -448,8 +621,9 @@ mod tests {
 
         let accepted = state.request_watch_from_agent(WatchRequest {
             request_id: "request-1".to_owned(),
-            tab_id: requested.identity.tab_id,
-            pane_id: requested.identity.pane_id,
+            tab_id: Some(requested.identity.tab_id),
+            pane_id: Some(requested.identity.pane_id),
+            requester: "OpenCode".to_owned(),
             label: "evil\n\u{1b}[31mspoof\u{1b}[0m text".to_owned(),
             requested_at_ms: 10,
         });
@@ -489,6 +663,25 @@ mod tests {
 
         assert_eq!(state.watch_state(&pane_a.identity), WatchState::Unwatched);
         assert_eq!(state.watch_state(&pane_b.identity), WatchState::Revoked);
+    }
+
+    #[test]
+    fn rewatching_after_revoke_advances_consent_epoch() {
+        let mut state = ConsentState::default();
+        let focused = pane(1, "build");
+        state.replace_panes(vec![focused.clone()]);
+
+        state.watch_focused();
+        state.unwatch_focused();
+        state.watch_focused();
+
+        let watch = state
+            .watches()
+            .iter()
+            .find(|watch| watch.identity == focused.identity)
+            .unwrap();
+        assert_eq!(watch.state, WatchState::Watched);
+        assert_eq!(watch.consent_epoch, 2);
     }
 
     #[test]
@@ -539,8 +732,9 @@ mod tests {
 
         let accepted = state.request_watch_from_agent(WatchRequest {
             request_id: "request-1".to_owned(),
-            tab_id: requested.identity.tab_id,
-            pane_id: requested.identity.pane_id,
+            tab_id: Some(requested.identity.tab_id),
+            pane_id: Some(requested.identity.pane_id),
+            requester: "OpenCode".to_owned(),
             label: "agent request".to_owned(),
             requested_at_ms: 10,
         });
@@ -548,7 +742,60 @@ mod tests {
         assert!(accepted);
         assert_eq!(
             state.pending_prompt().map(|prompt| &prompt.identity),
-            Some(&requested.identity)
+            Some(&Some(requested.identity.clone()))
+        );
+        let prompt = state.pending_prompt().unwrap();
+        assert_eq!(prompt.request_id.as_deref(), Some("request-1"));
+        assert_eq!(prompt.requested_at_ms, Some(10));
+        assert!(prompt
+            .target_label
+            .as_deref()
+            .is_some_and(|label| label.contains("logs")));
+        assert_eq!(prompt.label, "agent request");
+    }
+
+    #[test]
+    fn agent_watch_request_can_prompt_for_user_selected_pane() {
+        let mut state = ConsentState::default();
+        let build = pane(1, "build");
+        let logs = pane(2, "logs");
+        state.replace_panes(vec![build.clone(), logs.clone()]);
+        state.move_selection(1);
+
+        let accepted = state.request_watch_from_agent(WatchRequest {
+            request_id: "request-1".to_owned(),
+            tab_id: None,
+            pane_id: None,
+            requester: "OpenCode".to_owned(),
+            label: "choose build logs".to_owned(),
+            requested_at_ms: 10,
+        });
+        let confirmed = state.confirm_pending();
+
+        assert!(accepted);
+        assert_eq!(confirmed, Some(logs.identity.clone()));
+        assert_eq!(state.watch_state(&build.identity), WatchState::Unwatched);
+        assert_eq!(state.watch_state(&logs.identity), WatchState::Watched);
+    }
+
+    #[test]
+    fn agent_picker_request_rejects_empty_pane_list() {
+        let mut state = ConsentState::default();
+
+        let accepted = state.request_watch_from_agent(WatchRequest {
+            request_id: "request-1".to_owned(),
+            tab_id: None,
+            pane_id: None,
+            requester: "OpenCode".to_owned(),
+            label: "choose pane".to_owned(),
+            requested_at_ms: 10,
+        });
+
+        assert!(!accepted);
+        assert!(state.pending_prompt().is_none());
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("No terminal panes available to watch")
         );
     }
 
@@ -559,8 +806,9 @@ mod tests {
 
         let accepted = state.request_watch_from_agent(WatchRequest {
             request_id: "request-1".to_owned(),
-            tab_id: 1,
-            pane_id: 99,
+            tab_id: Some(1),
+            pane_id: Some(99),
+            requester: "OpenCode".to_owned(),
             label: "agent request".to_owned(),
             requested_at_ms: 10,
         });

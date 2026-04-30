@@ -5,18 +5,23 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zellij_mcp_plugin::capture::{CaptureEngine, CaptureRecord, RenderedPane};
+use zellij_mcp_plugin::capture::{CaptureEngine, RenderedPane};
 use zellij_mcp_plugin::config::normalize_configuration;
+use zellij_mcp_plugin::pane_tracking::{PaneTracker, RawPaneKey};
 use zellij_mcp_plugin::state::{ConsentState, PaneRow, PermissionUiState};
 use zellij_mcp_plugin::ui;
 use zellij_mcp_shared::{
-    BufferBounds, PaneIdentity, PaneKind, WatchRequest, WatchRequestState, WatchRequestStatus,
-    WatchState,
+    append_jsonl_records, compact_jsonl_records, BufferBounds, CaptureRecord, PaneIdentity,
+    PaneKind, PluginPermissionState, PluginStatus, WatchRequest, WatchRequestState,
+    WatchRequestStatus, WatchState, CAPTURES_FILE, PLUGIN_STATUS_FILE, WATCH_REQUEST_FILE,
+    WATCH_REQUEST_STATUS_FILE,
 };
 use zellij_tile::prelude::*;
 
 const DEFAULT_STATE_DIR: &str = "/host/target/zellij-mcp-spike-live";
 const WATCH_REQUEST_TTL_MS: u64 = 5 * 60 * 1000;
+const MAX_CAPTURE_RECORDS: usize = 1024;
+const CAPTURE_COMPACTION_INTERVAL: usize = 128;
 
 #[derive(Default)]
 struct Plugin {
@@ -28,21 +33,9 @@ struct Plugin {
     active_request: Option<WatchRequest>,
     request_by_identity: HashMap<PaneIdentity, WatchRequest>,
     original_titles: HashMap<PaneIdentity, String>,
-    pane_generations: HashMap<RawPaneKey, PaneGeneration>,
+    pane_tracker: PaneTracker,
     diagnostics_enabled: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct RawPaneKey {
-    tab_id: u32,
-    pane_id: u32,
-}
-
-#[derive(Debug, Clone)]
-struct PaneGeneration {
-    generation: u64,
-    fingerprint: String,
-    present: bool,
+    capture_records_since_compaction: usize,
 }
 
 struct RenderDiagnostic {
@@ -58,6 +51,7 @@ impl ZellijPlugin for Plugin {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
         self.apply_configuration(configuration);
         self.capture = CaptureEngine::new(BufferBounds::new(512, 8 * 1024));
+        self.clear_ephemeral_capture_store();
 
         subscribe(&[
             EventType::PaneUpdate,
@@ -80,11 +74,13 @@ impl ZellijPlugin for Plugin {
         match event {
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
                 self.state.permission = PermissionUiState::Granted;
+                self.publish_plugin_status();
                 set_timeout(1.0);
                 true
             }
             Event::PermissionRequestResult(PermissionStatus::Denied) => {
                 self.state.permission = PermissionUiState::Denied;
+                self.publish_plugin_status();
                 true
             }
             Event::PluginConfigurationChanged(configuration) => {
@@ -107,15 +103,15 @@ impl ZellijPlugin for Plugin {
                             pane_id: pane.id,
                         };
                         seen_panes.insert(key);
-                        let generation = self.generation_for_pane(key, &fingerprint);
+                        let observation = self.pane_tracker.observe(key, &fingerprint);
                         panes.push(PaneRow {
                             identity: PaneIdentity::new(
                                 self.session_id.clone(),
                                 tab_id,
                                 pane.id,
                                 PaneKind::Terminal,
-                                generation,
-                                fingerprint,
+                                observation.generation,
+                                observation.fingerprint,
                             ),
                             title: pane.title,
                             command: pane.terminal_command,
@@ -124,11 +120,15 @@ impl ZellijPlugin for Plugin {
                         });
                     }
                 }
-                for (key, generation) in &mut self.pane_generations {
-                    generation.present = seen_panes.contains(key);
-                }
-                self.state.replace_panes(panes);
+                self.pane_tracker
+                    .mark_presence(|key| seen_panes.contains(&key));
+                let watch_state_changed = self.state.replace_panes(panes);
                 self.sync_watched_pane_markers();
+                if watch_state_changed {
+                    self.publish_current_watch_records();
+                } else {
+                    self.publish_plugin_status();
+                }
                 true
             }
             Event::PaneRenderReport(report)
@@ -172,7 +172,7 @@ impl ZellijPlugin for Plugin {
             }
             Event::Timer(_) => {
                 self.poll_watch_request();
-                self.publish_watch_state_heartbeat();
+                self.publish_plugin_status();
                 set_timeout(1.0);
                 true
             }
@@ -188,9 +188,9 @@ impl ZellijPlugin for Plugin {
         let mut publish_watch_state = false;
         match pipe_message.name.as_str() {
             "zellij-mcp-watch-focused" => {
-                self.state.request_watch_focused();
-                if self.state.pending_prompt().is_some() {
-                    show_self(false);
+                if let Some(identity) = self.state.watch_focused() {
+                    self.mark_watched_pane(&identity);
+                    publish_watch_state = true;
                 }
             }
             "zellij-mcp-unwatch-focused" => {
@@ -200,6 +200,8 @@ impl ZellijPlugin for Plugin {
                 }
                 publish_watch_state = true;
             }
+            "zellij-mcp-approve-request" => self.approve_pending_request(),
+            "zellij-mcp-deny-request" => self.deny_pending_request(),
             "zellij-mcp-show-status" => show_self(false),
             "zellij-mcp-hide-status" => hide_self(),
             _ => {
@@ -212,13 +214,18 @@ impl ZellijPlugin for Plugin {
                 .capture
                 .watch_state_records(self.state.watches(), now_millis());
             self.publish_records(&records);
+            self.publish_plugin_status();
         }
 
         true
     }
 
     fn render(&mut self, _rows: usize, _cols: usize) {
-        ui::render(&self.state, &self.state_dir.display().to_string());
+        ui::render(
+            &self.state,
+            &self.session_id,
+            &self.state_dir.display().to_string(),
+        );
     }
 }
 
@@ -239,97 +246,131 @@ impl Plugin {
             .is_some_and(|value| value == "true" || value == "1");
     }
 
-    fn generation_for_pane(&mut self, key: RawPaneKey, fingerprint: &str) -> u64 {
-        let generation = self
-            .pane_generations
-            .entry(key)
-            .and_modify(|tracked| {
-                if !tracked.present || tracked.fingerprint != fingerprint {
-                    tracked.generation = tracked.generation.saturating_add(1);
-                    tracked.fingerprint = fingerprint.to_owned();
-                }
-                tracked.present = true;
-            })
-            .or_insert_with(|| PaneGeneration {
-                generation: 0,
-                fingerprint: fingerprint.to_owned(),
-                present: true,
-            });
-        generation.generation
-    }
-
     fn handle_key(&mut self, key: KeyWithModifier) {
-        if self.state.pending_prompt().is_none() || !key.key_modifiers.is_empty() {
+        if !key.key_modifiers.is_empty() {
+            return;
+        }
+
+        if self.state.pending_prompt().is_none() {
+            self.handle_controller_key(key);
             return;
         }
 
         match key.bare_key {
-            BareKey::Char('y') | BareKey::Enter => {
-                if self.active_request_is_expired() {
-                    if let Some(request) = self.active_request.clone() {
-                        self.publish_request_status(
-                            &request,
-                            WatchRequestState::Expired,
-                            "watch request expired before user approval",
-                        );
-                    }
-                    self.state.cancel_pending();
-                    self.clear_watch_request();
-                    return;
-                }
-                let approved_identity = self
+            BareKey::Char('y') | BareKey::Enter => self.approve_pending_request(),
+            BareKey::Char('j') => {
+                if self
                     .state
                     .pending_prompt()
-                    .map(|prompt| prompt.identity.clone());
-                self.state.confirm_pending();
-                if let Some(identity) = approved_identity {
-                    self.mark_watched_pane(&identity);
-                    match self.state.watch_state(&identity) {
-                        WatchState::Watched => {
-                            if let Some(request) = self.active_request.clone() {
-                                self.request_by_identity.insert(identity, request.clone());
-                                self.publish_request_status(
-                                    &request,
-                                    WatchRequestState::Approved,
-                                    "user approved pane watch",
-                                );
-                            }
-                        }
-                        WatchState::Stale => {
-                            if let Some(request) = self.active_request.clone() {
-                                self.publish_request_status(
-                                    &request,
-                                    WatchRequestState::Stale,
-                                    "pane disappeared before user approval",
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
+                    .is_some_and(|prompt| prompt.identity.is_none())
+                {
+                    self.state.move_selection(1);
                 }
-                self.clear_watch_request();
-                let records = self
-                    .capture
-                    .watch_state_records(self.state.watches(), now_millis());
-                self.publish_records(&records);
             }
-            BareKey::Char('n') | BareKey::Esc => {
-                if let Some(request) = self.active_request.clone() {
-                    self.publish_request_status(
-                        &request,
-                        WatchRequestState::Denied,
-                        "user denied pane watch",
-                    );
+            BareKey::Char('k') => {
+                if self
+                    .state
+                    .pending_prompt()
+                    .is_some_and(|prompt| prompt.identity.is_none())
+                {
+                    self.state.move_selection(-1);
                 }
-                self.state.cancel_pending();
-                self.clear_watch_request();
+            }
+            BareKey::Char('n') | BareKey::Esc => self.deny_pending_request(),
+            _ => {}
+        }
+    }
+
+    fn handle_controller_key(&mut self, key: KeyWithModifier) {
+        match key.bare_key {
+            BareKey::Char('j') => self.state.move_selection(1),
+            BareKey::Char('k') => self.state.move_selection(-1),
+            BareKey::Char('w') => {
+                if let Some(identity) = self.state.watch_selected() {
+                    self.mark_watched_pane(&identity);
+                    self.publish_current_watch_records();
+                    hide_self();
+                }
+            }
+            BareKey::Char('u') => {
+                if let Some(identity) = self.state.unwatch_selected() {
+                    self.unmark_watched_pane(&identity);
+                    self.publish_revoked_request_status(&identity);
+                    self.publish_current_watch_records();
+                    hide_self();
+                }
             }
             _ => {}
         }
     }
 
+    fn approve_pending_request(&mut self) {
+        if self.active_request_is_expired() {
+            if let Some(request) = self.active_request.clone() {
+                self.publish_request_status(
+                    &request,
+                    None,
+                    WatchRequestState::Expired,
+                    "watch request expired before user approval",
+                );
+            }
+            self.state.cancel_pending();
+            self.clear_watch_request();
+            self.publish_plugin_status();
+            hide_self();
+            return;
+        }
+
+        if let Some(identity) = self.state.confirm_pending() {
+            self.mark_watched_pane(&identity);
+            match self.state.watch_state(&identity) {
+                WatchState::Watched => {
+                    if let Some(request) = self.active_request.clone() {
+                        self.request_by_identity
+                            .insert(identity.clone(), request.clone());
+                        self.publish_request_status(
+                            &request,
+                            Some(&identity),
+                            WatchRequestState::Approved,
+                            "user approved pane watch",
+                        );
+                    }
+                }
+                WatchState::Stale => {
+                    if let Some(request) = self.active_request.clone() {
+                        self.publish_request_status(
+                            &request,
+                            Some(&identity),
+                            WatchRequestState::Stale,
+                            "pane disappeared before user approval",
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.clear_watch_request();
+        self.publish_current_watch_records();
+        hide_self();
+    }
+
+    fn deny_pending_request(&mut self) {
+        if let Some(request) = self.active_request.clone() {
+            self.publish_request_status(
+                &request,
+                None,
+                WatchRequestState::Denied,
+                "user denied pane watch",
+            );
+        }
+        self.state.cancel_pending();
+        self.clear_watch_request();
+        self.publish_plugin_status();
+        hide_self();
+    }
+
     fn poll_watch_request(&mut self) {
-        let path = self.state_dir.join("watch-request.json");
+        let path = self.state_dir.join(WATCH_REQUEST_FILE);
         let Ok(data) = fs::read_to_string(path) else {
             return;
         };
@@ -339,10 +380,13 @@ impl Plugin {
         if request_is_expired(&request) {
             self.publish_request_status(
                 &request,
+                None,
                 WatchRequestState::Expired,
                 "watch request expired before user approval",
             );
             self.clear_watch_request();
+            self.publish_plugin_status();
+            hide_self();
             return;
         }
         if self.active_request_id.as_deref() == Some(request.request_id.as_str()) {
@@ -357,32 +401,37 @@ impl Plugin {
         } else {
             self.publish_request_status(
                 &request,
+                None,
                 WatchRequestState::Stale,
                 "requested pane is not available in Zellij",
             );
             self.clear_watch_request();
+            self.publish_plugin_status();
         }
     }
 
     fn clear_watch_request(&mut self) {
-        let _ = fs::remove_file(self.state_dir.join("watch-request.json"));
+        let _ = fs::remove_file(self.state_dir.join(WATCH_REQUEST_FILE));
         self.active_request_id = None;
         self.active_request = None;
+    }
+
+    fn clear_ephemeral_capture_store(&self) {
+        // Consent is intentionally plugin-instance local for v1. A restarted plugin
+        // must not let old watched capture records become readable again.
+        let _ = fs::write(self.state_dir.join(CAPTURES_FILE), b"");
     }
 
     fn active_request_is_expired(&self) -> bool {
         self.active_request.as_ref().is_some_and(request_is_expired)
     }
 
-    fn publish_watch_state_heartbeat(&mut self) {
-        if self.state.watches().is_empty() {
-            return;
-        }
-
+    fn publish_current_watch_records(&mut self) {
         let records = self
             .capture
             .watch_state_records(self.state.watches(), now_millis());
         self.publish_records(&records);
+        self.publish_plugin_status();
     }
 
     fn mark_watched_pane(&mut self, identity: &PaneIdentity) {
@@ -451,6 +500,7 @@ impl Plugin {
         if let Some(request) = self.request_by_identity.remove(identity) {
             self.publish_request_status(
                 &request,
+                Some(identity),
                 WatchRequestState::Revoked,
                 "user revoked pane watch",
             );
@@ -461,6 +511,7 @@ impl Plugin {
         if let Some(request) = self.request_by_identity.remove(identity) {
             self.publish_request_status(
                 &request,
+                Some(identity),
                 WatchRequestState::Stale,
                 "watched pane is no longer available",
             );
@@ -470,13 +521,17 @@ impl Plugin {
     fn publish_request_status(
         &self,
         request: &WatchRequest,
+        identity: Option<&PaneIdentity>,
         state: WatchRequestState,
         message: &str,
     ) {
         let status = WatchRequestStatus {
             request_id: request.request_id.clone(),
-            tab_id: request.tab_id,
-            pane_id: request.pane_id,
+            tab_id: identity.map(|identity| identity.tab_id).or(request.tab_id),
+            pane_id: identity
+                .map(|identity| identity.pane_id)
+                .or(request.pane_id),
+            requester: request.requester.clone(),
             label: request.label.clone(),
             requested_at_ms: request.requested_at_ms,
             updated_at_ms: now_millis(),
@@ -484,29 +539,49 @@ impl Plugin {
             message: message.to_owned(),
         };
 
-        let path = self.state_dir.join("watch-request-status.json");
+        let path = self.state_dir.join(WATCH_REQUEST_STATUS_FILE);
         let Ok(data) = serde_json::to_vec(&status) else {
             return;
         };
         let _ = fs::write(path, data);
     }
 
-    fn publish_records(&self, records: &[CaptureRecord]) {
+    fn publish_records(&mut self, records: &[CaptureRecord]) {
         if records.is_empty() {
             return;
         }
 
-        let captures = self.state_dir.join("captures.jsonl");
-        let Ok(mut file) = OpenOptions::new().append(true).open(captures) else {
+        let captures = self.state_dir.join(CAPTURES_FILE);
+        let lines = records
+            .iter()
+            .filter_map(|record| serde_json::to_string(record).ok())
+            .collect::<Vec<_>>();
+        if append_jsonl_records(&captures, &lines).is_ok() {
+            self.capture_records_since_compaction += lines.len();
+            if self.capture_records_since_compaction >= CAPTURE_COMPACTION_INTERVAL {
+                let _ = compact_jsonl_records(&captures, MAX_CAPTURE_RECORDS);
+                self.capture_records_since_compaction = 0;
+            }
+        }
+    }
+
+    fn publish_plugin_status(&self) {
+        let status = PluginStatus {
+            session_id: self.session_id.clone(),
+            updated_at_ms: now_millis(),
+            permission: match self.state.permission {
+                PermissionUiState::Pending => PluginPermissionState::Pending,
+                PermissionUiState::Granted => PluginPermissionState::Granted,
+                PermissionUiState::Denied => PluginPermissionState::Denied,
+            },
+            pane_count: self.state.panes().len(),
+            watched_count: self.state.watched_count(),
+        };
+        let path = self.state_dir.join(PLUGIN_STATUS_FILE);
+        let Ok(data) = serde_json::to_vec(&status) else {
             return;
         };
-
-        for record in records {
-            let Ok(line) = serde_json::to_string(record) else {
-                continue;
-            };
-            let _ = writeln!(file, "{line}");
-        }
+        let _ = fs::write(path, data);
     }
 
     fn publish_render_diagnostics(&self, diagnostics: &[RenderDiagnostic]) {

@@ -5,7 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tempfile::tempdir;
-use zellij_mcp_shared::{BufferBounds, Cursor, OutputBuffer, PaneIdentity, PaneKind, WatchState};
+use zellij_mcp_shared::{
+    BufferBounds, Cursor, OutputBuffer, PaneIdentity, PaneKind, PluginPermissionState,
+    PluginStatus, WatchState,
+};
 use zellij_mcp_sidecar::store::CaptureRecord;
 
 fn sidecar() -> &'static str {
@@ -47,6 +50,7 @@ fn append_record(state_dir: &std::path::Path, line: &str) {
         captured_at,
         captured_at_ms: captured_at * 1000,
         pane: identity(),
+        consent_epoch: 1,
         watch_state: WatchState::Watched,
         read: buffer.read_after(Cursor::start()).unwrap(),
     };
@@ -55,6 +59,18 @@ fn append_record(state_dir: &std::path::Path, line: &str) {
         .open(state_dir.join("captures.jsonl"))
         .unwrap();
     writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+    let status = PluginStatus {
+        session_id: "session".to_owned(),
+        updated_at_ms: captured_at * 1000,
+        permission: PluginPermissionState::Granted,
+        pane_count: 1,
+        watched_count: 1,
+    };
+    std::fs::write(
+        state_dir.join("plugin-status.json"),
+        serde_json::to_vec(&status).unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]

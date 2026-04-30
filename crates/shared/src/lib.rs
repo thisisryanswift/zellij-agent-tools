@@ -4,14 +4,17 @@
 //! and sidecar cannot drift into separate state models.
 
 pub mod buffer;
+pub mod jsonl_store;
 pub mod pane_identity;
 pub mod protocol;
 
 pub use buffer::{BufferBounds, BufferError, BufferRead, BufferStats, CapturedLine, OutputBuffer};
+pub use jsonl_store::{append_bounded_jsonl, append_jsonl_records, compact_jsonl_records};
 pub use pane_identity::{ObservedPane, PaneIdentity, PaneKind};
 pub use protocol::{
-    CaptureEvent, Cursor, ReadError, WatchRequest, WatchRequestState, WatchRequestStatus,
-    WatchState, WatchedPane,
+    CaptureEvent, CaptureRecord, Cursor, PluginPermissionState, PluginStatus, ReadError,
+    WatchRequest, WatchRequestState, WatchRequestStatus, WatchState, WatchedPane, CAPTURES_FILE,
+    PLUGIN_STATUS_FILE, WATCH_REQUEST_FILE, WATCH_REQUEST_STATUS_FILE,
 };
 
 /// Current on-disk/IPC format version for scaffolded state.

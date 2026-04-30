@@ -1,9 +1,12 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::io;
 
 use serde::{Deserialize, Serialize};
 use zellij_mcp_shared::{
-    BufferStats, CapturedLine, Cursor, PaneIdentity, WatchRequestStatus, WatchState,
+    BufferStats, CapturedLine, Cursor, PaneIdentity, PluginPermissionState, PluginStatus,
+    WatchRequestStatus, WatchState,
 };
 
 use crate::store::{CaptureRecord, StoreReader};
@@ -22,16 +25,25 @@ impl ToolService {
     }
 
     pub fn get_watch_status(&self, token: Option<&str>) -> ToolResult<WatchStatus> {
-        let records = self.read_records(token)?;
+        let plugin = self
+            .store
+            .read_plugin_status(token)
+            .map_err(ToolError::from_store_error)?;
+        let records = self.read_records(token).unwrap_or_default();
         Ok(ToolOutput::new(
             format!(
-                "capture state is fresh; {} record(s) available",
+                "plugin is fresh; permissions: {:?}; {} watched pane(s); {} capture record(s) available",
+                plugin.permission,
+                plugin.watched_count,
                 records.len()
             ),
             WatchStatus {
                 fresh: true,
+                permission: plugin.permission,
+                pane_count: plugin.pane_count,
                 record_count: records.len(),
-                watched_count: watched_panes_from_records(&records).len(),
+                watched_count: plugin.watched_count,
+                plugin,
             },
         ))
     }
@@ -39,17 +51,51 @@ impl ToolService {
     pub fn list_watched_panes(&self, token: Option<&str>) -> ToolResult<WatchedPanes> {
         let records = self.read_records(token)?;
         let panes = watched_panes_from_records(&records);
-        Ok(ToolOutput::new(
-            format!("{} watched pane(s)", panes.len()),
-            WatchedPanes { panes },
-        ))
+        let content = watched_panes_content(&panes);
+        Ok(ToolOutput::new(content, WatchedPanes { panes }))
+    }
+
+    pub fn read_pane_snapshot_by_ref(
+        &self,
+        token: Option<&str>,
+        pane_ref: &str,
+        limit: usize,
+    ) -> ToolResult<PaneRead> {
+        ensure_limit(limit)?;
+        let records = self.read_records(token)?;
+        let pane = resolve_pane_ref(&records, pane_ref)?;
+        self.read_pane_snapshot_from_records(&records, &pane, limit)
+    }
+
+    pub fn read_pane_events_by_ref(
+        &self,
+        token: Option<&str>,
+        pane_ref: &str,
+        cursor: Cursor,
+        limit: usize,
+    ) -> ToolResult<PaneRead> {
+        ensure_limit(limit)?;
+        let records = self.read_records(token)?;
+        let pane = resolve_pane_ref(&records, pane_ref)?;
+        self.read_pane_events_from_records(&records, &pane, cursor, limit)
     }
 
     pub fn get_watch_request_status(&self, token: Option<&str>) -> ToolResult<WatchRequestStatus> {
-        let status = self
-            .store
-            .read_watch_request_status(token)
-            .map_err(ToolError::from_store_error)?;
+        let status = match self.store.read_watch_request_status(token) {
+            Ok(status) => status,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => WatchRequestStatus {
+                request_id: String::new(),
+                tab_id: None,
+                pane_id: None,
+                requester: "local MCP client".to_owned(),
+                label: String::new(),
+                requested_at_ms: 0,
+                updated_at_ms: 0,
+                state: zellij_mcp_shared::WatchRequestState::NoRequest,
+                message: "no active watch request".to_owned(),
+            },
+            Err(error) => return Err(ToolError::from_store_error(error)),
+        };
         Ok(ToolOutput::new(
             format!("watch request is {:?}", status.state),
             status,
@@ -64,15 +110,29 @@ impl ToolService {
     ) -> ToolResult<PaneRead> {
         ensure_limit(limit)?;
         let records = self.read_records(token)?;
+        self.read_pane_snapshot_from_records(&records, pane, limit)
+    }
+
+    fn read_pane_snapshot_from_records(
+        &self,
+        records: &[CaptureRecord],
+        pane: &PaneIdentity,
+        limit: usize,
+    ) -> ToolResult<PaneRead> {
         let state = pane_state(&records, pane)?;
         ensure_readable(state)?;
 
         let Some(state_record) = latest_pane_record(&records, pane) else {
             return Err(ToolError::PaneNotSelected);
         };
-        let record = latest_output_record(&records, pane).unwrap_or(state_record);
-        let lines = take_latest(record.read.lines.clone(), limit);
-        Ok(read_output(pane.clone(), record, lines))
+        let lines = snapshot_lines(
+            records,
+            pane,
+            state_record.consent_epoch,
+            state_record.read.stats,
+        );
+        let lines = take_latest(lines, limit);
+        Ok(read_output(pane.clone(), state_record, lines))
     }
 
     pub fn read_pane_events(
@@ -84,15 +144,47 @@ impl ToolService {
     ) -> ToolResult<PaneRead> {
         ensure_limit(limit)?;
         let records = self.read_records(token)?;
+        self.read_pane_events_from_records(&records, pane, cursor, limit)
+    }
+
+    fn read_pane_events_from_records(
+        &self,
+        records: &[CaptureRecord],
+        pane: &PaneIdentity,
+        cursor: Cursor,
+        limit: usize,
+    ) -> ToolResult<PaneRead> {
         let state = pane_state(&records, pane)?;
         ensure_readable(state)?;
 
         let mut matching_records = records
             .iter()
             .filter(|record| record.pane == *pane)
+            .filter(|record| record.consent_epoch == latest_consent_epoch(records, pane))
             .peekable();
         if matching_records.peek().is_none() {
             return Err(ToolError::PaneNotSelected);
+        }
+
+        let stats = latest_epoch_stats(records, pane);
+        if cursor.after_seq > 0 && stats.oldest_seq > 0 && cursor.after_seq < stats.oldest_seq {
+            return Err(ToolError::StaleCursor {
+                oldest_seq: stats.oldest_seq,
+                newest_seq: stats.newest_seq,
+            });
+        }
+        if cursor.after_seq > stats.newest_seq {
+            return Err(ToolError::StaleCursor {
+                oldest_seq: stats.oldest_seq,
+                newest_seq: stats.newest_seq,
+            });
+        }
+
+        if limit == 0 {
+            let Some(record) = latest_pane_record(records, pane) else {
+                return Err(ToolError::PaneNotSelected);
+            };
+            return Ok(read_output(pane.clone(), record, Vec::new()));
         }
 
         let mut lines = Vec::new();
@@ -119,9 +211,22 @@ impl ToolService {
     }
 
     fn read_records(&self, token: Option<&str>) -> Result<Vec<CaptureRecord>, ToolError> {
-        self.store
+        let plugin = self
+            .store
+            .read_plugin_status_allow_stale(token)
+            .map_err(ToolError::from_store_error)?;
+        let mut records = self
+            .store
             .read_recent(token, STORE_READ_LIMIT)
-            .map_err(ToolError::from_store_error)
+            .map_err(ToolError::from_store_error)?;
+        if plugin.watched_count == 0 {
+            for record in &mut records {
+                if record.watch_state == WatchState::Watched {
+                    record.watch_state = WatchState::Unwatched;
+                }
+            }
+        }
+        Ok(records)
     }
 }
 
@@ -142,8 +247,11 @@ impl<T> ToolOutput<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchStatus {
     pub fresh: bool,
+    pub permission: PluginPermissionState,
+    pub pane_count: usize,
     pub record_count: usize,
     pub watched_count: usize,
+    pub plugin: PluginStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +261,9 @@ pub struct WatchedPanes {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchedPaneSummary {
+    pub pane_ref: String,
     pub pane: PaneIdentity,
+    pub consent_epoch: u64,
     pub watch_state: WatchState,
     pub captured_at_ms: u64,
     pub stats: BufferStats,
@@ -162,6 +272,7 @@ pub struct WatchedPaneSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneRead {
     pub pane: PaneIdentity,
+    pub consent_epoch: u64,
     pub captured_at_ms: u64,
     pub cursor: Cursor,
     pub stats: BufferStats,
@@ -176,6 +287,8 @@ pub enum ToolError {
     PaneNotSelected,
     PaneIdentityMismatch,
     PermissionRevoked,
+    StaleCursor { oldest_seq: u64, newest_seq: u64 },
+    RequestPending,
     BoundsExceeded { max_lines: usize, requested: usize },
     StoreInvalid,
 }
@@ -184,6 +297,7 @@ impl ToolError {
     fn from_store_error(error: io::Error) -> Self {
         match error.kind() {
             io::ErrorKind::PermissionDenied => Self::Unauthorized,
+            io::ErrorKind::AlreadyExists => Self::RequestPending,
             io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound => Self::CaptureUnavailable,
             io::ErrorKind::TimedOut => Self::CaptureStale,
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => Self::StoreInvalid,
@@ -202,12 +316,51 @@ fn watched_panes_from_records(records: &[CaptureRecord]) -> Vec<WatchedPaneSumma
         .into_values()
         .filter(|record| record.watch_state == WatchState::Watched)
         .map(|record| WatchedPaneSummary {
+            pane_ref: pane_ref(&record.pane),
             pane: record.pane.clone(),
+            consent_epoch: record.consent_epoch,
             watch_state: record.watch_state,
             captured_at_ms: record.captured_at_ms,
             stats: record.read.stats,
         })
         .collect()
+}
+
+fn watched_panes_content(panes: &[WatchedPaneSummary]) -> String {
+    if panes.is_empty() {
+        return "0 watched pane(s)".to_owned();
+    }
+
+    let mut lines = vec![format!("{} watched pane(s):", panes.len())];
+    for pane in panes {
+        lines.push(format!(
+            "- pane_ref: {} | tab: {} | pane: {} | state: {:?} | newest_seq: {} | retained_events: {}",
+            pane.pane_ref,
+            pane.pane.tab_id,
+            pane.pane.pane_id,
+            pane.watch_state,
+            pane.stats.newest_seq,
+            pane.stats.retained_events
+        ));
+    }
+    lines.push("Use pane_ref with read_pane_snapshot or read_pane_events.".to_owned());
+    lines.join("\n")
+}
+
+fn resolve_pane_ref(
+    records: &[CaptureRecord],
+    requested_ref: &str,
+) -> Result<PaneIdentity, ToolError> {
+    let mut latest_by_ref: BTreeMap<String, &CaptureRecord> = BTreeMap::new();
+    for record in records {
+        latest_by_ref.insert(pane_ref(&record.pane), record);
+    }
+
+    let record = latest_by_ref
+        .get(requested_ref)
+        .ok_or(ToolError::PaneNotSelected)?;
+    ensure_readable(record.watch_state)?;
+    Ok(record.pane.clone())
 }
 
 fn pane_state(records: &[CaptureRecord], pane: &PaneIdentity) -> Result<WatchState, ToolError> {
@@ -264,14 +417,51 @@ fn latest_pane_record<'a>(
     records.iter().rev().find(|record| record.pane == *pane)
 }
 
-fn latest_output_record<'a>(
-    records: &'a [CaptureRecord],
+fn snapshot_lines(
+    records: &[CaptureRecord],
     pane: &PaneIdentity,
-) -> Option<&'a CaptureRecord> {
+    consent_epoch: u64,
+    stats: BufferStats,
+) -> Vec<CapturedLine> {
+    let mut lines_by_seq = BTreeMap::new();
+    for record in records {
+        if record.pane != *pane || record.consent_epoch != consent_epoch {
+            continue;
+        }
+        for line in &record.read.lines {
+            if stats.oldest_seq > 0 && line.seq < stats.oldest_seq {
+                continue;
+            }
+            if stats.newest_seq > 0 && line.seq > stats.newest_seq {
+                continue;
+            }
+            lines_by_seq.insert(line.seq, line.clone());
+        }
+    }
+    lines_by_seq.into_values().collect()
+}
+
+fn latest_consent_epoch(records: &[CaptureRecord], pane: &PaneIdentity) -> u64 {
+    latest_pane_record(records, pane).map_or(0, |record| record.consent_epoch)
+}
+
+fn latest_epoch_stats(records: &[CaptureRecord], pane: &PaneIdentity) -> BufferStats {
+    let consent_epoch = latest_consent_epoch(records, pane);
     records
         .iter()
         .rev()
-        .find(|record| record.pane == *pane && !record.read.lines.is_empty())
+        .find(|record| record.pane == *pane && record.consent_epoch == consent_epoch)
+        .map_or(
+            BufferStats {
+                oldest_seq: 0,
+                newest_seq: 0,
+                dropped_events: 0,
+                retained_events: 0,
+                retained_bytes: 0,
+                truncated: false,
+            },
+            |record| record.read.stats,
+        )
 }
 
 fn read_output(
@@ -295,6 +485,7 @@ fn read_output(
         content,
         PaneRead {
             pane,
+            consent_epoch: record.consent_epoch,
             captured_at_ms: record.captured_at_ms,
             cursor,
             stats: record.read.stats,
@@ -305,7 +496,13 @@ fn read_output(
 
 fn pane_key(pane: &PaneIdentity) -> String {
     format!(
-        "{}:{}:{}:{}:{}",
-        pane.session_id, pane.tab_id, pane.pane_id, pane.generation, pane.fingerprint
+        "{}:{}:{}:{:?}:{}:{}",
+        pane.session_id, pane.tab_id, pane.pane_id, pane.kind, pane.generation, pane.fingerprint
     )
+}
+
+fn pane_ref(pane: &PaneIdentity) -> String {
+    let mut hasher = DefaultHasher::new();
+    pane_key(pane).hash(&mut hasher);
+    format!("pane-{:016x}", hasher.finish())
 }

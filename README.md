@@ -13,7 +13,7 @@ The current sidecar surface includes CLI commands, a Rust service layer, and an 
 - Watched state must be visible and revocable by the user.
 - Agents can read bounded snapshots and deltas from watched panes only.
 - Agents cannot send text, keystrokes, or commands into panes in v1.
-- The sidecar fails closed when plugin state is missing, stale, unauthorized, or identity-mismatched.
+- The sidecar fails closed when plugin state is missing, unauthorized, revoked, stale for status diagnostics, or identity-mismatched.
 - Watched panes can contain secrets; v1 does not promise automatic secret redaction.
 - Watched output returned to an MCP client may be retained by that client outside this process.
 
@@ -97,7 +97,20 @@ export ZELLIJ_MCP_TOKEN=<token>
 cargo run -p zellij-mcp-sidecar -- request-status "$STATE_DIR"
 ```
 
-The request starts as `Pending`. Focus the plugin pane and press `y` on the zellij-mcp watch prompt to approve, or `n` to deny. If the first `y` only approved Zellij permissions, the request will remain `Pending`; press `y` again once the zellij-mcp watch prompt is visible. After approval, the target pane title should show `WATCHED | ...`.
+The request starts as `Pending`. Focus the plugin pane and press `y` on the zellij-mcp watch prompt to approve, or `n` to deny. If the request asks the user to choose a pane, use `j/k` to select the pane first. If key focus is unreliable, use a targeted pipe for the pending request:
+
+```bash
+zellij action pipe \
+  --plugin "file:$PWD/target/wasm32-wasip1/debug/zellij-mcp-plugin.wasm" \
+  --plugin-configuration "session_id=acceptance,state_dir=/host/target/$(basename "$STATE_DIR")" \
+  --name zellij-mcp-approve-request -- ok
+```
+
+Use `--name zellij-mcp-deny-request` to deny instead. Target the plugin URL and configuration; an untargeted broadcast pipe may not reach a hidden plugin pane reliably. If the first `y` only approved Zellij permissions, the request will remain `Pending`; press `y` again once the zellij-mcp watch prompt is visible. After approval, the target pane title should show `WATCHED | ...`.
+
+When no request prompt is active, the plugin pane acts as a compact controller dashboard: status chips at top, a selectable pane list, details for the selected pane, and a bottom keybar. Use `j/k` to move through the visible pane list, `w` to watch the selected pane, and `u` to unwatch the selected pane. These user-initiated actions are explicit consent actions and do not require a second prompt.
+
+The pane list is scoped to the current Zellij session. Panes in other Zellij sessions or OS windows need their own plugin/session context.
 
 Capture is render-report driven. For acceptance testing, produce fresh output in the watched terminal after approval before validating reads:
 
@@ -119,24 +132,26 @@ cargo run -p zellij-mcp-sidecar -- read-snapshot "$STATE_DIR" "$TOKEN" '<pane-js
 cargo run -p zellij-mcp-sidecar -- read-events "$STATE_DIR" "$TOKEN" '<pane-json>' <after-seq> 20
 ```
 
-Revoke a watch from the watched terminal pane:
+Revoke a watch from the plugin pane with `u` on the selected row, or from the watched terminal pane:
 
 ```bash
 zellij action focus-pane-id terminal_<pane-id>
 zellij action pipe --name zellij-mcp-unwatch-focused -- ok
 ```
 
+If the plugin is hidden, use a targeted pipe with the same `--plugin` and `--plugin-configuration` arguments shown above and `--name zellij-mcp-unwatch-focused`.
+
 The target pane title should lose the `WATCHED |` prefix. Future reads for the same pane identity should fail closed with `PermissionRevoked` or an equivalent non-readable state.
 
 ## Sidecar Commands
 
 - `init <state-dir>`: create private state and print a token.
-- `status <state-dir> [token]`: report whether plugin state is fresh.
+- `status <state-dir> [token]`: report whether plugin readiness is fresh, including permission state, pane count, and watched count.
 - `list-watched <state-dir> [token]`: list currently watched panes and pane identity JSON.
 - `read-snapshot <state-dir> [token] <pane-json> [limit]`: read bounded latest output for a watched pane.
 - `read-events <state-dir> [token] <pane-json> [after-seq] [limit]`: read bounded output after a cursor sequence.
 - `request-watch <state-dir> [token] <tab-id> <pane-id> [label]`: ask the plugin to prompt the user to watch a pane.
-- `request-status <state-dir> [token]`: report the latest request as `Pending`, `Approved`, `Denied`, `Expired`, `Revoked`, or `Stale`.
+- `request-status <state-dir> [token]`: report the latest request as `NoRequest`, `Pending`, `Approved`, `Denied`, `Expired`, `Revoked`, or `Stale`.
 - `serve <state-dir>`: run the MCP stdio server. The server reads its token from `ZELLIJ_MCP_TOKEN`.
 - `doctor <state-dir> [token]`: check state directory permissions, token availability, and plugin sync freshness without printing captured pane content.
 
@@ -159,6 +174,8 @@ The server currently implements newline-delimited JSON-RPC for `initialize`, `to
 - `read_pane_events`
 - `request_watch`
 
+For MCP clients, prefer the `pane_ref` returned by `list_watched_panes` when calling `read_pane_snapshot` or `read_pane_events`. The CLI still accepts the full pane identity JSON, but `pane_ref` avoids relying on MCP clients to preserve nested pane objects in tool arguments.
+
 Configure MCP clients to pass the state directory as the `serve` argument and provide the per-session token through `ZELLIJ_MCP_TOKEN`. Do not pass the token as a command argument, hard-code it, or reuse it across state directories.
 
 For full v1 setup, acceptance, and threat-model guidance, see `docs/v1-runbook.md`.
@@ -168,19 +185,21 @@ ToolHive users can build `Containerfile.sidecar`, run the workload with the stat
 ## Recovery
 
 - `Unauthorized`: use the token printed by `init`; do not reuse tokens across state directories.
-- `CaptureUnavailable`: plugin has not published state yet; confirm the plugin is running, visible, and permissions are granted.
-- `CaptureStale`: plugin stopped publishing fresh heartbeats; focus/check the plugin pane, then relaunch it with the same state dir if needed.
+- `CaptureUnavailable`: plugin has not published readiness or capture state yet; confirm the plugin is running, visible, and permissions are granted.
+- `CaptureStale`: plugin readiness is stale for status/doctor checks, or the pane itself is stale/suspended; focus/check the plugin pane, then relaunch it with the same state dir if needed.
 - `PaneNotSelected`: request/approve a watch for that pane before reading it.
 - `PaneIdentityMismatch`: refresh pane identity with `list-watched`; the original pane may have closed or been replaced.
 - `PermissionRevoked`: the user revoked the watch; request a new watch if access is still needed.
+- `RequestPending`: a watch request is already pending in Zellij; approve, deny, or let it expire before requesting another.
 - `BoundsExceeded`: lower the requested line limit.
 - `StoreInvalid`: re-run `init` in a private state directory; do not use world-readable state paths.
 
 ## Limitations
 
 - The MCP server is a local stdio transport around primitive pane tools; it does not control terminals or send keys.
-- Capture is based on rendered viewport reports, not a guaranteed append-only terminal log.
+- Capture is based on rendered viewport reports, not a guaranteed append-only terminal log. Event reads are coalesced to reduce prompt redraw and per-keystroke noise; snapshots reconstruct the bounded retained post-consent output.
 - Existing scrollback is not shared silently; capture is future-oriented after consent.
+- The local capture file is periodically compacted to the latest 1024 JSONL records; MCP clients may retain returned output outside this process.
 - There is no automatic secret redaction.
 - Same-UID local processes that can read the state directory or token are outside the v1 threat boundary.
 - Native plugin binary tests are not supported; use `cargo test -p zellij-mcp-plugin --lib` and the WASM build target.
@@ -192,13 +211,13 @@ This checkout is still a development scaffold, but the intended local demo path 
 1. Build the sidecar and plugin with the commands above.
 2. Initialize a private state directory with `zellij-mcp-sidecar init <state-dir>` and keep the printed token private.
 3. Launch the Zellij plugin with a `state_dir=/host/...` configuration pointing at the same directory.
-4. Focus the terminal pane to share and press the configured Zellij watch keybind, or run `zellij action pipe --name zellij-mcp-watch-focused -- ok`.
-5. Approve the watch in the plugin prompt.
+4. Focus the plugin pane, select a pane with `j/k`, and press `w`, or focus the terminal pane to share and press the configured Zellij watch keybind/run `zellij action pipe --name zellij-mcp-watch-focused -- ok`.
+5. The selected or focused pane is watched immediately because the user-initiated action is approval.
 6. Run a command in that watched pane.
 7. Read through the sidecar/tool layer using the token.
 8. Revoke the watch with the configured unwatch keybind, or run `zellij action pipe --name zellij-mcp-unwatch-focused -- ok`, and verify future reads fail with `PermissionRevoked`.
 
-Agent-requested watches use `ZELLIJ_MCP_TOKEN=<token> zellij-mcp-sidecar request-watch <state-dir> <tab-id> <pane-id> [label]`. Check the current request lifecycle with `zellij-mcp-sidecar request-status <state-dir>` while `ZELLIJ_MCP_TOKEN` is set.
+Agent-requested watches use the MCP `request_watch` tool. The agent may provide both `tab_id` and `pane_id` for a known pane, or omit both so the Zellij plugin shows a pane picker for the user to choose from. It may also provide `requester` metadata such as `OpenCode`; the plugin displays this separately from the untrusted agent note. The sidecar CLI still supports targeted requests with `ZELLIJ_MCP_TOKEN=<token> zellij-mcp-sidecar request-watch <state-dir> <tab-id> <pane-id> [label]`. Agent-requested watches auto-show the plugin, require explicit approval, then hide the plugin after a completed decision. Check the current request lifecycle with `zellij-mcp-sidecar request-status <state-dir>` while `ZELLIJ_MCP_TOKEN` is set.
 
 Use `zellij-mcp-sidecar list-watched <state-dir> <token>` to get pane identities, then pass a pane identity JSON object to `read-snapshot` or `read-events`.
 

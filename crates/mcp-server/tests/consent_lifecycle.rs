@@ -30,6 +30,7 @@ fn record(captured_at: u64) -> CaptureRecord {
         captured_at,
         captured_at_ms: captured_at * 1000,
         pane,
+        consent_epoch: 1,
         watch_state: WatchState::Watched,
         read,
     }
@@ -85,18 +86,18 @@ fn missing_or_invalid_token_is_rejected() {
 }
 
 #[test]
-fn stale_state_fails_closed_after_sidecar_restart() {
+fn old_capture_records_remain_readable_when_plugin_status_is_fresh() {
     let dir = tempdir().unwrap();
     let store = StoreReader::new(dir.path());
     let token = store.init_state().unwrap();
     append_record(dir.path(), &record(now_secs() - 60)).unwrap();
 
     let restarted_store = StoreReader::new(dir.path());
-    let error = restarted_store
+    let records = restarted_store
         .read_recent(Some(token.expose_for_cli()), 10)
-        .unwrap_err();
+        .unwrap();
 
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(records.len(), 1);
 }
 
 #[test]
@@ -143,6 +144,10 @@ fn state_and_token_files_are_user_only() {
         .unwrap()
         .mode()
         & 0o777;
+    let plugin_status_mode = std::fs::metadata(dir.path().join("plugin-status.json"))
+        .unwrap()
+        .mode()
+        & 0o777;
     let token_mode = std::fs::metadata(dir.path().join("session.token"))
         .unwrap()
         .mode()
@@ -150,6 +155,7 @@ fn state_and_token_files_are_user_only() {
 
     assert_eq!(state_mode, 0o700);
     assert_eq!(captures_mode, 0o600);
+    assert_eq!(plugin_status_mode, 0o600);
     assert_eq!(token_mode, 0o600);
 }
 
@@ -160,17 +166,82 @@ fn watch_request_writes_pending_status() {
     let token = store.init_state().unwrap();
 
     let request = store
-        .write_watch_request(Some(token.expose_for_cli()), 1, 7, "build pane".to_owned())
+        .write_watch_request(
+            Some(token.expose_for_cli()),
+            Some(1),
+            Some(7),
+            "build pane".to_owned(),
+            Some("OpenCode".to_owned()),
+        )
         .unwrap();
     let status = store
         .read_watch_request_status(Some(token.expose_for_cli()))
         .unwrap();
 
     assert_eq!(status.request_id, request.request_id);
-    assert_eq!(status.tab_id, 1);
-    assert_eq!(status.pane_id, 7);
+    assert_eq!(status.tab_id, Some(1));
+    assert_eq!(status.pane_id, Some(7));
+    assert_eq!(status.requester, "OpenCode");
     assert_eq!(status.label, "build pane");
     assert_eq!(status.state, WatchRequestState::Pending);
+}
+
+#[test]
+fn pending_watch_request_cannot_be_overwritten() {
+    let dir = tempdir().unwrap();
+    let store = StoreReader::new(dir.path());
+    let token = store.init_state().unwrap();
+
+    let first = store
+        .write_watch_request(
+            Some(token.expose_for_cli()),
+            Some(1),
+            Some(7),
+            "first request".to_owned(),
+            Some("OpenCode".to_owned()),
+        )
+        .unwrap();
+    let error = store
+        .write_watch_request(
+            Some(token.expose_for_cli()),
+            Some(1),
+            Some(8),
+            "second request".to_owned(),
+            Some("OtherAgent".to_owned()),
+        )
+        .unwrap_err();
+    let status = store
+        .read_watch_request_status(Some(token.expose_for_cli()))
+        .unwrap();
+
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(status.request_id, first.request_id);
+    assert_eq!(status.pane_id, Some(7));
+    assert_eq!(status.requester, "OpenCode");
+    assert_eq!(status.label, "first request");
+}
+
+#[test]
+fn watch_request_defaults_requester() {
+    let dir = tempdir().unwrap();
+    let store = StoreReader::new(dir.path());
+    let token = store.init_state().unwrap();
+
+    let request = store
+        .write_watch_request(
+            Some(token.expose_for_cli()),
+            None,
+            None,
+            "choose pane".to_owned(),
+            None,
+        )
+        .unwrap();
+    let status = store
+        .read_watch_request_status(Some(token.expose_for_cli()))
+        .unwrap();
+
+    assert_eq!(request.requester, "local MCP client");
+    assert_eq!(status.requester, "local MCP client");
 }
 
 #[cfg(unix)]
@@ -181,7 +252,13 @@ fn watch_request_status_file_is_user_only() {
     let token = store.init_state().unwrap();
 
     store
-        .write_watch_request(Some(token.expose_for_cli()), 1, 7, "build pane".to_owned())
+        .write_watch_request(
+            Some(token.expose_for_cli()),
+            Some(1),
+            Some(7),
+            "build pane".to_owned(),
+            None,
+        )
         .unwrap();
 
     let status_mode = std::fs::metadata(dir.path().join("watch-request-status.json"))

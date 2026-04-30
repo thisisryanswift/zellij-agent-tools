@@ -61,8 +61,8 @@ ZELLIJ_MCP_TOKEN=<token> cargo run -p zellij-mcp-sidecar -- doctor "$STATE_DIR"
 
 Doctor statuses:
 
-- `pass`: state permissions, token, and fresh plugin sync are usable.
-- `warn`: setup is structurally valid, but the plugin has not published fresh state yet.
+- `pass`: state permissions, token, parseable capture store, and fresh plugin readiness sync are usable.
+- `warn`: setup is structurally valid, but the plugin has not published fresh readiness state yet.
 - `fail`: token, permissions, stale state, or malformed state must be fixed before use.
 
 The doctor report does not include captured pane content.
@@ -150,13 +150,26 @@ zellij action new-pane --name acceptance-pane -- bash -lc 'printf "acceptance re
 zellij action list-panes --json
 ```
 
-Use MCP `request_watch` with the target pane's `tab_id` and `pane_id`. The plugin will show a zellij-mcp watch prompt. Focus the plugin pane and press `y` to approve or `n` to deny.
+Use MCP `request_watch` with the target pane's `tab_id` and `pane_id`, or omit both so the user chooses in Zellij. The MCP client may include `requester` metadata such as `OpenCode`; the plugin shows this separately from the untrusted agent note. The plugin auto-shows a zellij-mcp watch prompt. Focus the plugin pane, use `j/k` if pane selection is needed, and press `y` to approve or `n` to deny. If key focus is unreliable, approve or deny the pending request with a targeted pipe:
+
+```bash
+zellij action pipe \
+  --plugin "file:$PWD/target/wasm32-wasip1/debug/zellij-mcp-plugin.wasm" \
+  --plugin-configuration "session_id=acceptance,state_dir=/host/target/$(basename "$STATE_DIR")" \
+  --name zellij-mcp-approve-request -- ok
+```
+
+Use `--name zellij-mcp-deny-request` to deny instead. Target the plugin URL and configuration; an untargeted broadcast pipe may not reach a hidden plugin pane reliably. After a completed decision, the plugin hides itself again.
+
+For user-initiated sharing, focus the plugin controller dashboard, select a pane with `j/k`, and press `w`; press `u` to revoke the selected pane. You can also focus the terminal pane and run `zellij action pipe --name zellij-mcp-watch-focused -- ok`. These watch the selected or focused pane immediately because the explicit user action is approval; the prompt flow is only required for agent-requested watches.
+
+The dashboard lists panes from the current Zellij session only. Other Zellij windows may be attached to separate sessions; run `zellij list-sessions` to inspect them and launch/attach the plugin in the session you want to share from.
 
 After approval, verify:
 
 - `get_watch_request_status` returns `Approved`.
 - The target pane title starts with `WATCHED |`.
-- `list_watched_panes` returns exactly the approved pane.
+- `list_watched_panes` returns exactly the approved pane and includes a copyable `pane_ref` in text and structured output.
 
 Produce fresh output after approval because capture is render-report driven:
 
@@ -167,8 +180,8 @@ printf 'postwatch capture check\n'
 
 Then verify:
 
-- `read_pane_snapshot` returns the post-approval output.
-- `read_pane_events` returns bounded output after the requested cursor.
+- `read_pane_snapshot` with the returned `pane_ref` returns the post-approval output.
+- `read_pane_events` with the returned `pane_ref` returns bounded, coalesced line-oriented output after the requested cursor. Same-row typing/prompt redraws are filtered where possible, but the source is still rendered viewport reports rather than a guaranteed terminal byte stream.
 
 Revoke access:
 
@@ -176,6 +189,8 @@ Revoke access:
 zellij action focus-pane-id terminal_<pane-id>
 zellij action pipe --name zellij-mcp-unwatch-focused -- ok
 ```
+
+If the plugin is hidden, use a targeted pipe with the same `--plugin` and `--plugin-configuration` arguments shown above and `--name zellij-mcp-unwatch-focused`.
 
 After revocation, verify:
 
@@ -218,6 +233,7 @@ Use OS or agent-level controls if you need a hard boundary:
 
 - Capture is rendered viewport based, not a guaranteed append-only terminal log.
 - Existing scrollback is not shared silently.
+- The local capture file is periodically compacted to the latest 1024 JSONL records; MCP clients may retain returned output outside this process.
 - No automatic secret redaction is performed.
 - Native plugin binary tests are not supported; use plugin library tests plus the WASI build.
-- Human approval is required for native Zellij permission prompts and zellij-mcp watch prompts.
+- Human approval is required for native Zellij permission prompts and agent-requested zellij-mcp watch prompts. User-initiated focused-pane sharing treats the explicit user action as approval.

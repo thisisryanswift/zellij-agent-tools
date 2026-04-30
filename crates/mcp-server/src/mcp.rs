@@ -93,26 +93,54 @@ impl McpServer {
             "get_watch_request_status" => tool_result(service.get_watch_request_status(token)),
             "list_watched_panes" => tool_result(service.list_watched_panes(token)),
             "read_pane_snapshot" => {
-                let pane = pane_arg(&arguments)?;
                 let limit = optional_usize_arg(&arguments, "limit", 20)?;
-                tool_result(service.read_pane_snapshot(token, &pane, limit))
+                if let Some(pane_ref) = optional_string_arg(&arguments, "pane_ref")? {
+                    if arguments.get("pane").is_some() {
+                        return Err("provide either pane_ref or pane, not both".to_owned());
+                    }
+                    tool_result(service.read_pane_snapshot_by_ref(token, &pane_ref, limit))
+                } else {
+                    let pane = pane_arg(&arguments)?;
+                    tool_result(service.read_pane_snapshot(token, &pane, limit))
+                }
             }
             "read_pane_events" => {
-                let pane = pane_arg(&arguments)?;
                 let after_seq = optional_u64_arg(&arguments, "after_seq", 0)?;
                 let limit = optional_usize_arg(&arguments, "limit", 20)?;
-                tool_result(service.read_pane_events(token, &pane, Cursor::after(after_seq), limit))
+                if let Some(pane_ref) = optional_string_arg(&arguments, "pane_ref")? {
+                    if arguments.get("pane").is_some() {
+                        return Err("provide either pane_ref or pane, not both".to_owned());
+                    }
+                    tool_result(service.read_pane_events_by_ref(
+                        token,
+                        &pane_ref,
+                        Cursor::after(after_seq),
+                        limit,
+                    ))
+                } else {
+                    let pane = pane_arg(&arguments)?;
+                    tool_result(service.read_pane_events(
+                        token,
+                        &pane,
+                        Cursor::after(after_seq),
+                        limit,
+                    ))
+                }
             }
             "request_watch" => {
-                let tab_id = required_u32_arg(&arguments, "tab_id")?;
-                let pane_id = required_u32_arg(&arguments, "pane_id")?;
+                let tab_id = optional_u32_arg(&arguments, "tab_id")?;
+                let pane_id = optional_u32_arg(&arguments, "pane_id")?;
+                if tab_id.is_some() != pane_id.is_some() {
+                    return Err("tab_id and pane_id must be provided together".to_owned());
+                }
                 let label = arguments
                     .get("label")
                     .and_then(Value::as_str)
-                    .unwrap_or("requested pane")
+                    .unwrap_or("agent requested pane")
                     .to_owned();
+                let requester = optional_string_arg(&arguments, "requester")?;
                 let request = StoreReader::new(&self.state_dir)
-                    .write_watch_request(token, tab_id, pane_id, label)
+                    .write_watch_request(token, tab_id, pane_id, label, requester)
                     .map_err(|error| error.to_string())?;
                 Ok(mcp_tool_output(
                     format!("watch request {} is pending", request.request_id),
@@ -178,30 +206,45 @@ fn tools_list_result() -> Value {
         tool("read_pane_snapshot", "Read a bounded latest snapshot for one watched pane", json!({
             "type": "object",
             "properties": {
+                "pane_ref": { "type": "string", "description": "Pane reference from list_watched_panes" },
                 "pane": { "type": "object" },
                 "limit": { "type": "integer", "minimum": 0, "maximum": 200 }
             },
-            "required": ["pane"],
+            "oneOf": [
+                { "required": ["pane_ref"] },
+                { "required": ["pane"] }
+            ],
             "additionalProperties": false,
         })),
         tool("read_pane_events", "Read watched pane output after a cursor sequence", json!({
             "type": "object",
             "properties": {
+                "pane_ref": { "type": "string", "description": "Pane reference from list_watched_panes" },
                 "pane": { "type": "object" },
                 "after_seq": { "type": "integer", "minimum": 0 },
                 "limit": { "type": "integer", "minimum": 0, "maximum": 200 }
             },
-            "required": ["pane"],
+            "oneOf": [
+                { "required": ["pane_ref"] },
+                { "required": ["pane"] }
+            ],
             "additionalProperties": false,
         })),
-        tool("request_watch", "Ask Zellij to prompt the user to approve watching a pane", json!({
+        tool("request_watch", "Ask Zellij to prompt the user to choose and approve a pane to watch", json!({
             "type": "object",
             "properties": {
-                "tab_id": { "type": "integer", "minimum": 0 },
-                "pane_id": { "type": "integer", "minimum": 0 },
+                "tab_id": { "type": "integer", "minimum": 0, "description": "Optional target tab; provide with pane_id to request a known pane" },
+                "pane_id": { "type": "integer", "minimum": 0, "description": "Optional target pane; provide with tab_id to request a known pane" },
+                "requester": { "type": "string", "description": "Optional label for the MCP client or agent asking for access" },
                 "label": { "type": "string" }
             },
-            "required": ["tab_id", "pane_id"],
+            "oneOf": [
+                { "required": ["tab_id", "pane_id"] },
+                { "not": { "anyOf": [
+                    { "required": ["tab_id"] },
+                    { "required": ["pane_id"] }
+                ]}}
+            ],
             "additionalProperties": false,
         })),
     ]})
@@ -238,17 +281,27 @@ fn pane_arg(arguments: &Value) -> Result<PaneIdentity, String> {
     serde_json::from_value(pane.clone()).map_err(|error| format!("invalid pane: {error}"))
 }
 
-fn required_u32_arg(arguments: &Value, key: &str) -> Result<u32, String> {
-    let value = arguments
-        .get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("missing or invalid {key}"))?;
-    u32::try_from(value).map_err(|_| format!("{key} is too large"))
+fn optional_u32_arg(arguments: &Value, key: &str) -> Result<Option<u32>, String> {
+    arguments.get(key).map_or(Ok(None), |value| {
+        let value = value.as_u64().ok_or_else(|| format!("invalid {key}"))?;
+        u32::try_from(value)
+            .map(Some)
+            .map_err(|_| format!("{key} is too large"))
+    })
 }
 
 fn optional_u64_arg(arguments: &Value, key: &str, default: u64) -> Result<u64, String> {
     arguments.get(key).map_or(Ok(default), |value| {
         value.as_u64().ok_or_else(|| format!("invalid {key}"))
+    })
+}
+
+fn optional_string_arg(arguments: &Value, key: &str) -> Result<Option<String>, String> {
+    arguments.get(key).map_or(Ok(None), |value| {
+        value
+            .as_str()
+            .map(|value| Some(value.to_owned()))
+            .ok_or_else(|| format!("invalid {key}"))
     })
 }
 

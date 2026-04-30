@@ -4,36 +4,20 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-use zellij_mcp_shared::{
-    BufferRead, PaneIdentity, WatchRequest, WatchRequestState, WatchRequestStatus, WatchState,
-};
+use zellij_mcp_shared::{PluginStatus, WatchRequest, WatchRequestState, WatchRequestStatus};
 
 use crate::auth::{self, CapabilityToken};
+
+pub use zellij_mcp_shared::{
+    CaptureRecord, CAPTURES_FILE, PLUGIN_STATUS_FILE, WATCH_REQUEST_FILE, WATCH_REQUEST_STATUS_FILE,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-pub const CAPTURES_FILE: &str = "captures.jsonl";
-pub const WATCH_REQUEST_FILE: &str = "watch-request.json";
-pub const WATCH_REQUEST_STATUS_FILE: &str = "watch-request-status.json";
 pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_FUTURE_SKEW: Duration = Duration::from_secs(2);
 pub const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(300);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CaptureRecord {
-    pub captured_at: u64,
-    pub captured_at_ms: u64,
-    pub pane: PaneIdentity,
-    #[serde(default = "default_watch_state")]
-    pub watch_state: WatchState,
-    pub read: BufferRead,
-}
-
-fn default_watch_state() -> WatchState {
-    WatchState::Watched
-}
 
 #[derive(Debug, Clone)]
 pub struct StoreReader {
@@ -63,6 +47,13 @@ impl StoreReader {
             .append(true)
             .open(&captures)?;
         set_private_file(&captures)?;
+        let plugin_status = self.plugin_status_path();
+        let _file = private_file_options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&plugin_status)?;
+        set_private_file(&plugin_status)?;
 
         auth::init_token(&self.state_dir)
     }
@@ -96,24 +87,77 @@ impl StoreReader {
         Ok(records.into_iter().collect())
     }
 
+    pub fn read_plugin_status(&self, token: Option<&str>) -> io::Result<PluginStatus> {
+        self.read_plugin_status_with_staleness(token, true)
+    }
+
+    pub fn read_plugin_status_allow_stale(&self, token: Option<&str>) -> io::Result<PluginStatus> {
+        self.read_plugin_status_with_staleness(token, false)
+    }
+
+    fn read_plugin_status_with_staleness(
+        &self,
+        token: Option<&str>,
+        enforce_staleness: bool,
+    ) -> io::Result<PluginStatus> {
+        auth::validate_token(&self.state_dir, token)?;
+        ensure_private_dir(&self.state_dir)?;
+        let path = self.plugin_status_path();
+        auth::ensure_private_file(&path)?;
+        let data = fs::read_to_string(path)?;
+        if data.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "plugin has not published status yet",
+            ));
+        }
+        let status: PluginStatus = serde_json::from_str(&data).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid plugin status: {error}"),
+            )
+        })?;
+        self.ensure_plugin_status_valid(&status, enforce_staleness)?;
+        Ok(status)
+    }
+
     pub fn write_watch_request(
         &self,
         token: Option<&str>,
-        tab_id: u32,
-        pane_id: u32,
+        tab_id: Option<u32>,
+        pane_id: Option<u32>,
         label: String,
+        requester: Option<String>,
     ) -> io::Result<WatchRequest> {
         auth::validate_token(&self.state_dir, token)?;
         ensure_private_dir(&self.state_dir)?;
+        if let Ok(status) = self.read_watch_request_status(token) {
+            if status.state == WatchRequestState::Pending {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("watch request already pending: {}", status.request_id),
+                ));
+            }
+        }
 
         let requested_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_millis() as u64;
+        let requester = requester.unwrap_or_else(|| "local MCP client".to_owned());
         let request = WatchRequest {
-            request_id: format!("watch-{tab_id}-{pane_id}-{requested_at_ms}"),
+            request_id: format!(
+                "watch-{}-{}-{requested_at_ms}",
+                tab_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "choose".to_owned()),
+                pane_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "pane".to_owned())
+            ),
             tab_id,
             pane_id,
+            requester,
             label,
             requested_at_ms,
         };
@@ -121,6 +165,7 @@ impl StoreReader {
             request_id: request.request_id.clone(),
             tab_id,
             pane_id,
+            requester: request.requester.clone(),
             label: request.label.clone(),
             requested_at_ms,
             updated_at_ms: requested_at_ms,
@@ -186,6 +231,39 @@ impl StoreReader {
         self.state_dir.join(CAPTURES_FILE)
     }
 
+    fn plugin_status_path(&self) -> PathBuf {
+        self.state_dir.join(PLUGIN_STATUS_FILE)
+    }
+
+    fn ensure_plugin_status_valid(
+        &self,
+        status: &PluginStatus,
+        enforce_staleness: bool,
+    ) -> io::Result<()> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_millis() as u64;
+
+        let max_future_skew_ms = self.max_future_skew.as_millis() as u64;
+        if status.updated_at_ms > now_ms.saturating_add(max_future_skew_ms) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "plugin status timestamp is too far in the future",
+            ));
+        }
+
+        let max_staleness_ms = self.max_staleness.as_millis() as u64;
+        if enforce_staleness && now_ms.saturating_sub(status.updated_at_ms) > max_staleness_ms {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "plugin status is stale",
+            ));
+        }
+
+        Ok(())
+    }
+
     fn ensure_latest_record_fresh(&self, latest_record: Option<&CaptureRecord>) -> io::Result<()> {
         let Some(latest_record) = latest_record else {
             return Err(io::Error::new(
@@ -203,14 +281,6 @@ impl StoreReader {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "capture record timestamp is too far in the future",
-            ));
-        }
-
-        let age = Duration::from_secs(now.saturating_sub(latest_record.captured_at));
-        if age > self.max_staleness {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("capture state is stale: {}s old", age.as_secs()),
             ));
         }
 

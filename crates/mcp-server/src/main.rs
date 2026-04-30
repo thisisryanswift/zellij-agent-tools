@@ -85,9 +85,10 @@ fn main() -> io::Result<()> {
                 .unwrap_or_else(|| format!("tab {tab_id} pane {pane_id}"));
             let request = StoreReader::new(state_dir).write_watch_request(
                 token.as_deref(),
-                tab_id,
-                pane_id,
+                Some(tab_id),
+                Some(pane_id),
                 label,
+                None,
             )?;
             println!("{}", serde_json::to_string(&request).unwrap());
         }

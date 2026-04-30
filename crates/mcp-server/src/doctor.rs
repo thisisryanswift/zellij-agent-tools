@@ -1,9 +1,10 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{StoreReader, CAPTURES_FILE};
+use crate::store::{CaptureRecord, StoreReader, CAPTURES_FILE, PLUGIN_STATUS_FILE};
 use crate::tools::{ToolError, ToolService};
 
 #[cfg(unix)]
@@ -27,6 +28,10 @@ impl Doctor {
         let mut checks = Vec::new();
         checks.push(check_state_dir(&self.state_dir));
         checks.push(check_captures_file(&self.state_dir.join(CAPTURES_FILE)));
+        checks.push(check_plugin_status_file(
+            &self.state_dir.join(PLUGIN_STATUS_FILE),
+        ));
+        checks.push(check_capture_store(&self.state_dir.join(CAPTURES_FILE)));
         checks.push(check_token_available(self.token.as_deref()));
         checks.push(check_plugin_sync(&self.state_dir, self.token.as_deref()));
 
@@ -139,6 +144,94 @@ fn check_captures_file(path: &Path) -> DoctorCheck {
         CheckStatus::Pass,
         "captures file exists and is private".to_owned(),
     )
+}
+
+fn check_plugin_status_file(path: &Path) -> DoctorCheck {
+    match check_private_regular_file(path, "plugin_status_file") {
+        Some(check) => check,
+        None => check(
+            "plugin_status_file",
+            CheckStatus::Pass,
+            "plugin status file exists and is private".to_owned(),
+        ),
+    }
+}
+
+fn check_capture_store(path: &Path) -> DoctorCheck {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            return check(
+                "capture_store",
+                CheckStatus::Fail,
+                format!("captures file is not readable: {error}"),
+            )
+        }
+    };
+
+    for line in BufReader::new(file).lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                return check(
+                    "capture_store",
+                    CheckStatus::Fail,
+                    format!("captures file cannot be read: {error}"),
+                )
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Err(error) = serde_json::from_str::<CaptureRecord>(&line) {
+            return check(
+                "capture_store",
+                CheckStatus::Fail,
+                format!("captures file contains malformed records: {error}"),
+            );
+        }
+    }
+
+    check(
+        "capture_store",
+        CheckStatus::Pass,
+        "captures file is parseable".to_owned(),
+    )
+}
+
+fn check_private_regular_file(path: &Path, name: &'static str) -> Option<DoctorCheck> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Some(check(
+                name,
+                CheckStatus::Fail,
+                format!("file is not readable: {error}"),
+            ))
+        }
+    };
+
+    if !metadata.file_type().is_file() {
+        return Some(check(
+            name,
+            CheckStatus::Fail,
+            "path is not a regular file".to_owned(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(check(
+                name,
+                CheckStatus::Fail,
+                format!("file is not private: {mode:o}"),
+            ));
+        }
+    }
+
+    None
 }
 
 fn check_token_available(token: Option<&str>) -> DoctorCheck {
